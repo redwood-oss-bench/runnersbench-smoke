@@ -1,0 +1,82 @@
+name: Runner Benchmark Smoke
+on:
+  workflow_dispatch:
+
+jobs:
+  burst:
+    runs-on: coreload-fast-4core-4thread-16gb
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4]
+    steps:
+      - name: Host parity & CPU check
+        run: |
+          echo "cpus=$(nproc) virt=$(systemd-detect-virt || true)"
+          free -h
+          uname -a
+
+  cache:
+    runs-on: coreload-fast-4core-4thread-16gb
+    steps:
+      - name: Generate 1 GiB deterministic blob
+        run: |
+          dd if=/dev/zero bs=1M count=1024 status=none | tr '\0' 'A' > /tmp/blob.bin
+          sha256sum /tmp/blob.bin > /tmp/blob.sha
+      - name: Save 1 GiB cache
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/blob.bin
+          key: smoke-1gb-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Delete local blob
+        run: rm -f /tmp/blob.bin
+      - name: Restore 1 GiB cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/blob.bin
+          key: smoke-1gb-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Verify checksum
+        run: sha256sum -c /tmp/blob.sha
+
+  docker-cold:
+    runs-on: coreload-fast-4core-4thread-16gb
+    steps:
+      - uses: crazy-max/ghaction-github-runtime@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Write sample Dockerfile
+        run: |
+          mkdir -p /tmp/app
+          printf '{"name":"smoke","version":"1.0.0"}\n' > /tmp/app/package.json
+          cat <<'EOF' > /tmp/app/Dockerfile
+          FROM node:24-alpine
+          WORKDIR /app
+          COPY package.json .
+          RUN node -e "console.log('layer-built')"
+          EOF
+      - name: Cold BuildKit build + GHA mode=max cache push
+        run: |
+          docker buildx build /tmp/app \
+            --cache-to type=gha,mode=max,scope=smoke-${{ github.run_id }} \
+            --load -t smoke:cold
+
+  docker-cached:
+    needs: docker-cold
+    runs-on: coreload-fast-4core-4thread-16gb
+    steps:
+      - uses: crazy-max/ghaction-github-runtime@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Write identical Dockerfile
+        run: |
+          mkdir -p /tmp/app
+          printf '{"name":"smoke","version":"1.0.0"}\n' > /tmp/app/package.json
+          cat <<'EOF' > /tmp/app/Dockerfile
+          FROM node:24-alpine
+          WORKDIR /app
+          COPY package.json .
+          RUN node -e "console.log('layer-built')"
+          EOF
+      - name: Cached BuildKit build (expect CACHED)
+        run: |
+          docker buildx build /tmp/app --progress=plain \
+            --cache-from type=gha,scope=smoke-${{ github.run_id }} \
+            --load -t smoke:cached
