@@ -1,0 +1,183 @@
+name: Runnersbench v6 Full
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: Runner label to benchmark
+        required: false
+        default: coreload-fast-4core-4thread-16gb
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  burst-pickup:
+    name: burst-pickup (${{ matrix.slot }}/4)
+    runs-on: ${{ inputs.label || 'coreload-fast-4core-4thread-16gb' }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4]
+    steps:
+      - name: Record host shape and pickup time
+        env:
+          SLOT: ${{ matrix.slot }}
+        run: |
+          set -euo pipefail
+          START_UTC=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
+          NPROC=$(nproc)
+          MEM_MB=$(free -m | awk '/Mem:/ {print $2}')
+          echo "BURST_SLOT=${SLOT} START_UTC=${START_UTC} RUNNER=${RUNNER_NAME:-unset} NPROC=${NPROC} MEM_MB=${MEM_MB}"
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread|Core|Socket|L3' || true
+          cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
+
+  runnersbench-v6:
+    name: runnersbench-v6 (12 workloads + 1 GiB cache)
+    runs-on: ${{ inputs.label || 'coreload-fast-4core-4thread-16gb' }}
+    timeout-minutes: 30
+    outputs:
+      cache_key: ${{ steps.meta.outputs.key }}
+      save_runner: ${{ steps.meta.outputs.runner }}
+    env:
+      CACHE_KEY: rb-v6-1gb-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: lockyer-labs/runnersbench
+          ref: 112b66664609a40d862fbe657ed5e26971d924e4
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          cache: false
+      - name: Record metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          echo "BENCH_RUNNER=${RUNNER_NAME:-unset} KEY=${CACHE_KEY} BENCH_VER=$(cat bench/VERSION)"
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread|Core|Socket|L3' || true
+          cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
+          printf 'key=%s\nrunner=%s\n' "$CACHE_KEY" "${RUNNER_NAME:-unset}" >> "$GITHUB_OUTPUT"
+      - name: Generate 1 GiB cache payload
+        run: |
+          echo "CACHE_DIR=$RUNNER_TEMP/cache-bench" >> "$GITHUB_ENV"
+          python bench/cache.py generate "$RUNNER_TEMP/cache-bench"
+      - name: Cache save (1 GiB)
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: ${{ env.CACHE_KEY }}
+      - name: Clear local cache payload
+        run: python bench/cache.py saved "$CACHE_DIR"
+      - name: Cache restore (1 GiB same-job)
+        id: restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: ${{ env.CACHE_KEY }}
+          fail-on-cache-miss: true
+      - name: Check restored data
+        run: python bench/cache.py restored "$CACHE_DIR" "${{ steps.restore.outputs.cache-hit }}"
+      - name: Run all 12 Runnersbench v6 workloads
+        env:
+          RUNNER_SPEC: '{"provider":"coreload","label":"coreload-fast-4core-4thread-16gb","vcpu":4,"ram_gb":16,"arch":"x64","os":"linux"}'
+        run: |
+          set -euo pipefail
+          python bench/run.py --output "$RUNNER_TEMP/result.json"
+          echo "FULL_RESULT_JSON $(jq -c '{benchmark_version, system: {cpu_model: .system.cpu.model, cpus: .system.cpu.available_cpus, memory_bytes: .system.memory.total_bytes}, benchmarks}' "$RUNNER_TEMP/result.json")"
+          jq -e '(.benchmarks | to_entries | map(select(.value | type == "object" and has("error"))) | length) == 0' "$RUNNER_TEMP/result.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: runnersbench-v6-result
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+
+  cache-1gb-crossbox:
+    name: cache-1gb-crossbox (fresh VM restore)
+    needs: [runnersbench-v6]
+    runs-on: ${{ inputs.label || 'coreload-fast-4core-4thread-16gb' }}
+    timeout-minutes: 15
+    env:
+      CACHE_KEY: ${{ needs.runnersbench-v6.outputs.cache_key }}
+      SAVE_RUNNER: ${{ needs.runnersbench-v6.outputs.save_runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: lockyer-labs/runnersbench
+          ref: 112b66664609a40d862fbe657ed5e26971d924e4
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          cache: false
+      - name: Restore 1 GiB cache on fresh runner
+        id: restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/cache-bench
+          key: ${{ env.CACHE_KEY }}
+          fail-on-cache-miss: true
+      - name: Verify 1 GiB restored payload
+        run: |
+          set -euo pipefail
+          BYTES=$(du -sb "$RUNNER_TEMP/cache-bench" | awk '{print $1}')
+          echo "CROSSBOX_CACHE_JSON {\"save_runner\":\"${SAVE_RUNNER}\",\"restore_runner\":\"${RUNNER_NAME:-unset}\",\"cache_hit\":\"${{ steps.restore.outputs.cache-hit }}\",\"bytes\":${BYTES}}"
+          test "${{ steps.restore.outputs.cache-hit }}" = "true"
+          test "$BYTES" -ge 1073741824
+
+  docker-cold:
+    name: docker-cold (Runnersbench v6)
+    runs-on: ${{ inputs.label || 'coreload-fast-4core-4thread-16gb' }}
+    timeout-minutes: 15
+    env:
+      DOCKER_SCOPE: docker-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: lockyer-labs/runnersbench
+          ref: 112b66664609a40d862fbe657ed5e26971d924e4
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          cache: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: crazy-max/ghaction-github-runtime@v4
+      - name: Cold build
+        run: |
+          set -euo pipefail
+          python bench/docker.py cold "$DOCKER_SCOPE"
+          echo "DOCKER_COLD_JSON $(cat "$RUNNER_TEMP/docker-cold.json")"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docker-cold-result
+          path: ${{ runner.temp }}/docker-cold.json
+
+  docker-cached:
+    name: docker-cached (Runnersbench v6)
+    needs: [docker-cold]
+    runs-on: ${{ inputs.label || 'coreload-fast-4core-4thread-16gb' }}
+    timeout-minutes: 15
+    env:
+      DOCKER_SCOPE: docker-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: lockyer-labs/runnersbench
+          ref: 112b66664609a40d862fbe657ed5e26971d924e4
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          cache: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: crazy-max/ghaction-github-runtime@v4
+      - name: Cached build
+        run: |
+          set -euo pipefail
+          python bench/docker.py cached "$DOCKER_SCOPE"
+          echo "DOCKER_CACHED_JSON $(cat "$RUNNER_TEMP/docker-cached.json")"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docker-cached-result
+          path: ${{ runner.temp }}/docker-cached.json
